@@ -180,6 +180,11 @@ export class PerfLog {
     if (this.events.length > maxEvents) this.events.shift();
   }
 
+  audioStats(fill, rate) {
+    this.audioFill = fill;
+    this.audioRate = rate;
+  }
+
   audioUnderrun(queueFrames) {
     this.audioUnderruns++;
     if (typeof queueFrames === "number") this.audioQueueFrames = queueFrames;
@@ -247,6 +252,8 @@ export class PerfLog {
       longTasks: b.longTasks,
       longTaskMaxMs: round(b.longTaskMsMax, 0),
       underruns: this.audioUnderruns,
+      audioFill: this.audioFill,
+      audioRate: this.audioRate === undefined ? undefined : round(this.audioRate, 3),
     };
 
     const memory = performance.memory;

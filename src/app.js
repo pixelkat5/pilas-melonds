@@ -558,7 +558,9 @@ class AudioEngine {
         outputChannelCount: [2],
       });
       this.node.port.onmessage = (event) => {
-        if (event.data?.type === "underrun") perfLog.audioUnderrun();
+        const data = event.data;
+        if (data?.type === "underrun") perfLog.audioUnderrun();
+        else if (data?.type === "stats") perfLog.audioStats(data.fill, data.rate);
       };
       this.gainNode = this.context.createGain();
       this.node.connect(this.gainNode);

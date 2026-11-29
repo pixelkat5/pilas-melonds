@@ -1,4 +1,5 @@
 import { PerfLog } from "./perf-log.js";
+import { ImageStore } from "./image-store.js";
 
 const screenWidth = 256;
 const screenHeight = 192;
@@ -1895,7 +1896,14 @@ function rawSyncfs(populate) {
   return new Promise((resolve, reject) => {
     const startedAt = performance.now();
     perfLog.event("syncfs-start", populate ? "populate" : `persist (${syncReason})`);
-    Module.FS.syncfs(populate, (err) => {
+    Module.FS.syncfs(populate, async (err) => {
+      if (!err && !populate && imageStore?.active) {
+        try {
+          await imageStore.persist();
+        } catch (error) {
+          err = error;
+        }
+      }
       perfLog.event("syncfs-end", `${Math.round(performance.now() - startedAt)}ms${err ? " error" : ""}`);
       if (err) reject(err);
       else resolve();
@@ -1919,81 +1927,64 @@ function syncfs(populate) {
   return run;
 }
 
-// IDBFS rewrites a whole file whenever its mtime changes, even if the bytes are identical. The core
-// touches the big NAND/SD images regularly, so every persist cloned and stored tens of MB on the main
-// thread. Remember a hash of what IndexedDB holds for each large file and skip the write when the
-// content has not really changed.
-const idbLargeFileBytes = 1024 * 1024;
-const persistedHashes = new Map();
+// The big disk images are persisted in chunks by ImageStore, so IDBFS must leave them alone.
+let imageStore = null;
+const imagePaths = [dsiNandPath, dsiSdPath, dldiSdPath];
 
-function hashBytes(bytes) {
-  let a = 0x811c9dc5 | 0;
-  let b = 0x01000193 | 0;
-  const tail = bytes.byteLength & 3;
-  const words = bytes.byteOffset % 4 === 0
-    ? new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2)
-    : new Uint32Array(bytes.slice(0, bytes.byteLength - tail).buffer);
-  for (let i = 0; i < words.length; i++) {
-    const w = words[i];
-    a = Math.imul(a ^ w, 0x01000193);
-    b = Math.imul(b + w, 0x85ebca6b) ^ (b >>> 15);
-  }
-  for (let i = bytes.byteLength - tail; i < bytes.byteLength; i++) {
-    a = Math.imul(a ^ bytes[i], 0x01000193);
-  }
-  return `${bytes.byteLength}:${(a >>> 0).toString(16)}:${(b >>> 0).toString(16)}`;
-}
-
-function installIdbfsDedupe() {
+function skipImagesInIdbfs() {
   const idbfs = Module.IDBFS;
   const originalStore = idbfs.storeRemoteEntry;
-
   idbfs.storeRemoteEntry = (store, path, entry, callback) => {
-    const contents = entry?.contents;
-    if (!contents || contents.byteLength < idbLargeFileBytes) {
-      originalStore(store, path, entry, callback);
-      return;
-    }
-
-    const timestamp = entry.timestamp instanceof Date ? entry.timestamp.getTime() : entry.timestamp;
-    const known = persistedHashes.get(path);
-
-    // Same mtime as the last time we confirmed it matches IndexedDB, nothing to hash.
-    if (known && known.timestamp === timestamp) {
+    if (imageStore?.isTracked(path)) {
       callback();
       return;
     }
-
-    const startedAt = performance.now();
-    const hash = hashBytes(contents);
-    const hashMs = Math.round(performance.now() - startedAt);
-
-    if (known && known.hash === hash) {
-      persistedHashes.set(path, { hash, timestamp });
-      perfLog.event("idbfs-skip", `${path} ${contents.byteLength}B unchanged, hash ${hashMs}ms`);
-      callback();
-      return;
-    }
-
-    originalStore(store, path, entry, (err) => {
-      if (!err) persistedHashes.set(path, { hash, timestamp });
-      perfLog.event("idbfs-store", `${path} ${contents.byteLength}B hash ${hashMs}ms${err ? " error" : ""}`);
-      callback(err);
-    });
+    originalStore(store, path, entry, callback);
   };
 }
 
-// Right after populate the in-memory files equal what IndexedDB holds, so record their hashes.
-function recordPersistedHashes() {
-  for (const path of [dsiNandPath, dsiSdPath, dldiSdPath]) {
-    try {
-      const node = Module.FS.lookupPath(path).node;
-      const bytes = node.contents?.subarray(0, node.usedBytes);
-      if (bytes && bytes.byteLength >= idbLargeFileBytes) {
-        persistedHashes.set(path, { hash: hashBytes(bytes), timestamp: Module.FS.stat(path).mtime.getTime() });
+// Removes an image left in IDBFS by older versions, it would otherwise be reloaded on every start.
+function deleteLegacyImage(path) {
+  return new Promise((resolve) => {
+    const open = indexedDB.open(mountRoot, Module.IDBFS.DB_VERSION);
+    open.onerror = () => resolve(false);
+    open.onsuccess = () => {
+      const db = open.result;
+      try {
+        const tx = db.transaction([Module.IDBFS.DB_STORE_NAME], "readwrite");
+        tx.objectStore(Module.IDBFS.DB_STORE_NAME).delete(path);
+        tx.oncomplete = () => {
+          db.close();
+          resolve(true);
+        };
+        tx.onerror = tx.onabort = () => {
+          db.close();
+          resolve(false);
+        };
+      } catch {
+        db.close();
+        resolve(false);
       }
-    } catch {
-      // File does not exist yet.
+    };
+  });
+}
+
+async function restoreImages() {
+  for (const path of imagePaths) {
+    try {
+      if (await imageStore.load(path)) {
+        await deleteLegacyImage(path);
+        continue;
+      }
+
+      // Not stored in chunks yet. Anything populate loaded came from the old whole-file storage.
+      if (imageStore.adopt(path) > 0) {
+        setStatus("Moving disk image to new storage");
+        await imageStore.persist();
+        await deleteLegacyImage(path);
+      }
+    } catch (error) {
+      console.error(error);
     }
   }
 }
@@ -2001,9 +1992,12 @@ function recordPersistedHashes() {
 async function initStorage() {
   mkdir(mountRoot);
   Module.FS.mount(Module.IDBFS, {}, mountRoot);
-  installIdbfsDedupe();
+  imageStore = new ImageStore(Module.FS, imagePaths);
+  imageStore.log = (text) => perfLog.event("image-chunks", text);
+  const tracking = await imageStore.install();
+  skipImagesInIdbfs();
   await syncfs(true);
-  recordPersistedHashes();
+  if (tracking) await restoreImages();
   mkdir(saveRoot);
   mkdir(stateRoot);
   mkdir(systemRoot);
@@ -3405,6 +3399,7 @@ document.addEventListener("visibilitychange", () => {
   } else {
     audio.suspendForBackground();
     flushSaves(false);
+    if (imageStore?.hasDirty()) syncStorageSnapshot();
   }
 });
 
@@ -3499,6 +3494,7 @@ globalThis.PilasMelonDS = {
   setRenderer,
   mediaBridge,
   wifiBridge,
+  perfLog,
   get instance() { return instance; },
   get module() { return Module; },
   get renderer() { return videoRenderer?.mode || ""; },

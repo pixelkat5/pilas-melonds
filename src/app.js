@@ -103,6 +103,7 @@ let workerEmu = { frames: 0, emuMs: 0, emuMaxMs: 0, audioMs: 0 };
 let workerSizes = { nand: 0, sd: 0, dldi: 0 };
 let lastSentMask = -1;
 let workerFramesTotal = 0;
+let workerCameraMask = 0;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const rendererStorageKey = "pilas.renderer";
@@ -752,7 +753,7 @@ class BrowserMediaBridge {
     this.micMute.gain.value = 0;
 
     this.micProcessor.onaudioprocess = (event) => {
-      if (!Module || !instance) return;
+      if (!coreReady()) return;
 
       const input = event.inputBuffer.getChannelData(0);
       const pcm = new Int16Array(input.length);
@@ -761,10 +762,7 @@ class BrowserMediaBridge {
         pcm[i] = sample < 0 ? sample * 32768 : sample * 32767;
       }
 
-      const ptr = Module._malloc(pcm.byteLength);
-      Module.HEAP16.set(pcm, ptr >> 1);
-      Module._pilas_push_mic_samples(instance, ptr, pcm.length);
-      Module._free(ptr);
+      pushMicToCore(pcm);
     };
 
     this.micSource.connect(this.micProcessor);
@@ -856,7 +854,7 @@ class BrowserMediaBridge {
   }
 
   pushCameraFrame() {
-    if (!Module || !instance || !this.cameraCtx || !this.cameraVideo?.videoWidth) return;
+    if (!coreReady() || !this.cameraCtx || !this.cameraVideo?.videoWidth) return;
 
     this.cameraCtx.drawImage(this.cameraVideo, 0, 0, cameraWidth, cameraHeight);
     const rgba = this.cameraCtx.getImageData(0, 0, cameraWidth, cameraHeight).data;
@@ -885,22 +883,12 @@ class BrowserMediaBridge {
       }
     }
 
-    const ptr = Module._malloc(this.cameraFrame.byteLength);
-    Module.HEAPU32.set(this.cameraFrame, ptr >> 2);
-    const selectedCamera = Number(cameraSelect.value) || 0;
-    const activeMask = Module._pilas_camera_active_mask(instance);
-    const targetMask = activeMask || (1 << selectedCamera);
-    for (let num = 0; num < 2; num++) {
-      if (targetMask & (1 << num)) {
-        Module._pilas_push_camera_yuyv(instance, num, ptr, this.cameraFrame.length);
-      }
-    }
-    Module._free(ptr);
+    pushCameraToCore(this.cameraFrame, Number(cameraSelect.value) || 0);
   }
 
   pollCore() {
-    if (!Module || !instance || !this.cameraActive) return;
-    const activeMask = Module._pilas_camera_active_mask(instance);
+    if (!coreReady() || !this.cameraActive) return;
+    const activeMask = cameraActiveMask();
     if (activeMask) {
       const names = [];
       if (activeMask & 1) names.push("outer");
@@ -1280,12 +1268,12 @@ class WifiBridge {
     this.channel?.close();
     this.channel = null;
     this.internet.stop();
-    if (Module && instance) Module._pilas_set_wifi_bridge_enabled(instance, 0);
+    setWifiBridge(false);
     this.updateUi("off");
   }
 
   autoStart() {
-    if (!Module || !instance || wifiModeSelect.value !== "browser") return;
+    if (!coreReady() || wifiModeSelect.value !== "browser") return;
     this.connectBrowser(true);
   }
 
@@ -1295,7 +1283,7 @@ class WifiBridge {
     this.channel?.close();
     this.channel = null;
     this.internet.start();
-    if (Module && instance) Module._pilas_set_wifi_bridge_enabled(instance, 1);
+    setWifiBridge(true);
     this.updateUi("browser internet");
     if (!quiet) setStatus("Browser internet enabled");
   }
@@ -1307,7 +1295,7 @@ class WifiBridge {
       if (!event.data || event.data.peerId === this.peerId) return;
       this.receive(event.data.packet);
     });
-    if (Module && instance) Module._pilas_set_wifi_bridge_enabled(instance, 1);
+    setWifiBridge(true);
     this.updateUi("local");
     setStatus("Local tab Wi-Fi enabled");
   }
@@ -1327,7 +1315,7 @@ class WifiBridge {
 
     socket.addEventListener("open", () => {
       if (this.socket !== socket) return;
-      if (Module && instance) Module._pilas_set_wifi_bridge_enabled(instance, 1);
+      setWifiBridge(true);
       this.updateUi("bridge");
       setStatus("Wi-Fi bridge connected");
     });
@@ -1335,7 +1323,7 @@ class WifiBridge {
     socket.addEventListener("close", () => {
       if (this.socket !== socket) return;
       this.socket = null;
-      if (Module && instance) Module._pilas_set_wifi_bridge_enabled(instance, 0);
+      setWifiBridge(false);
       this.updateUi("off");
     });
 
@@ -1353,7 +1341,7 @@ class WifiBridge {
   }
 
   receive(buffer) {
-    if (!Module || !instance || !(buffer instanceof ArrayBuffer) || buffer.byteLength < wifiHeaderBytes) return;
+    if (!coreReady() || !(buffer instanceof ArrayBuffer) || buffer.byteLength < wifiHeaderBytes) return;
 
     const view = new DataView(buffer);
     const type = view.getUint8(0);
@@ -1366,7 +1354,12 @@ class WifiBridge {
   }
 
   pushToCore(type, body, tsLow = 0, tsHigh = 0, aid = 0) {
-    if (!Module || !instance || !(body instanceof Uint8Array)) return;
+    if (!coreReady() || !(body instanceof Uint8Array)) return;
+    if (workerMode) {
+      const copy = body.slice();
+      coreWorker.postMessage({ type: "wifiRx", packetType: type, body: copy, tsLow, tsHigh, aid }, [copy.buffer]);
+      return;
+    }
     const ptr = allocBytes(body);
     Module._pilas_push_wifi_rx(instance, type, ptr, body.length, tsLow, tsHigh, aid);
     freePtr(ptr);
@@ -1384,6 +1377,15 @@ class WifiBridge {
       const tsHigh = Module._pilas_wifi_tx_timestamp_high(instance) >>> 0;
       const aid = Module._pilas_wifi_tx_aid(instance) & 0xFFFF;
       const body = ptr && len > 0 ? Module.HEAPU8.slice(ptr, ptr + len) : new Uint8Array();
+      this.route(type, body, tsLow, tsHigh, aid);
+      Module._pilas_wifi_tx_drop(instance);
+      sent++;
+    }
+  }
+
+  // Sends a packet the core produced to whichever Wi-Fi bridge is active.
+  route(type, body, tsLow, tsHigh, aid) {
+    {
       const packet = new Uint8Array(wifiHeaderBytes + body.length);
       const view = new DataView(packet.buffer);
       view.setUint8(0, type & 0xFF);
@@ -1404,8 +1406,6 @@ class WifiBridge {
         this.socket.send(packet);
         label = wifiPacketLabels.get(type) || "bridge";
       }
-      Module._pilas_wifi_tx_drop(instance);
-      sent++;
       if (label) this.updateUi(label);
     }
   }
@@ -2170,7 +2170,14 @@ async function downloadStorageImage(kind) {
     const path = kind === "nand" ? dsiNandPath : (kind === "dldi" ? dldiSdPath : dsiSdPath);
     const label = kind === "nand" ? "NAND" : (kind === "dldi" ? "DLDI SD image" : "SD image");
     const filename = kind === "nand" ? "pilas-dsi-internal.nand" : (kind === "dldi" ? "pilas-dldi-sd.img" : "pilas-dsi-sd.img");
-    const bytes = readFile(path);
+    let bytes;
+    if (workerMode) {
+      const result = await coreCall({ type: "downloadImage", kind });
+      if (!result.ok) throw new Error(`${label} is not stored in the browser yet`);
+      bytes = result.bytes;
+    } else {
+      bytes = readFile(path);
+    }
     if (!bytes.length) throw new Error(`${label} is not stored in the browser yet`);
     downloadBytes(bytes, filename);
     setStatus(`${label} exported`);
@@ -2197,7 +2204,11 @@ function ciaCommonKeyBytes() {
 }
 
 async function installCiaFile(file) {
-  if (!Module || !instance || !file) return;
+  if (!coreReady() || !file) return;
+  if (workerMode) {
+    await installCiaWorker(file);
+    return;
+  }
 
   const wasPaused = paused;
   const shouldRebootMenu = romLoaded && stateStem === "dsi-firmware-menu";
@@ -2346,7 +2357,7 @@ async function saveSystemBytes(key, bytes, options = {}) {
       dldiSdEnableInput.checked = true;
       storageSet(dldiSdAutoStorageKey, "1");
     }
-    await coreCall({ type: "saveSystem", key, path: def.path, bytes }, [bytes.buffer]);
+    await coreCall({ type: "saveSystem", key, path: def.path, bytes, sync }, [bytes.buffer]);
     if (status) setStatus(`${def.label} saved`);
     return;
   }
@@ -2414,7 +2425,7 @@ async function fetchBytes(url) {
 }
 
 async function applySystemManifest(manifest, baseUrl = location.href) {
-  if (!Module) return [];
+  if (!coreReady()) return [];
 
   const loaded = [];
   for (const key of Object.keys(systemFileDefs)) {
@@ -2429,7 +2440,8 @@ async function applySystemManifest(manifest, baseUrl = location.href) {
   }
 
   if (loaded.length === 0) throw new Error("Manifest has no recognized system files");
-  await syncfs(false);
+  if (workerMode) coreWorker.postMessage({ type: "flush", force: true });
+  else await syncfs(false);
   setStatus(`System files saved: ${loaded.join(", ")}`);
   return loaded;
 }
@@ -2459,6 +2471,43 @@ async function autoloadSystemManifestFromQuery() {
     console.error(error);
     setStatus("Manifest failed");
   }
+}
+
+function pushMicToCore(pcm) {
+  if (workerMode) {
+    coreWorker.postMessage({ type: "mic", pcm }, [pcm.buffer]);
+    return;
+  }
+  const ptr = Module._malloc(pcm.byteLength);
+  Module.HEAP16.set(pcm, ptr >> 1);
+  Module._pilas_push_mic_samples(instance, ptr, pcm.length);
+  Module._free(ptr);
+}
+
+function pushCameraToCore(frame, selectedCamera) {
+  if (workerMode) {
+    coreWorker.postMessage({ type: "camera", frame: frame.slice(), selected: selectedCamera });
+    return;
+  }
+  const ptr = Module._malloc(frame.byteLength);
+  Module.HEAPU32.set(frame, ptr >> 2);
+  const activeMask = Module._pilas_camera_active_mask(instance);
+  const targetMask = activeMask || (1 << selectedCamera);
+  for (let num = 0; num < 2; num++) {
+    if (targetMask & (1 << num)) {
+      Module._pilas_push_camera_yuyv(instance, num, ptr, frame.length);
+    }
+  }
+  Module._free(ptr);
+}
+
+function cameraActiveMask() {
+  return workerMode ? workerCameraMask : Module._pilas_camera_active_mask(instance);
+}
+
+function setWifiBridge(enabled) {
+  if (workerMode) coreWorker?.postMessage({ type: "wifiEnable", enabled });
+  else if (Module && instance) Module._pilas_set_wifi_bridge_enabled(instance, enabled ? 1 : 0);
 }
 
 function coreReady() {
@@ -2596,6 +2645,13 @@ function onWorkerMessage(event) {
     case "saveState":
       saveValue.textContent = message.value;
       break;
+    case "wifiTx":
+      wifiBridge.route(message.packetType, message.body, message.tsLow, message.tsHigh, message.aid);
+      break;
+    case "cameraMask":
+      workerCameraMask = message.mask;
+      mediaBridge.pollCore();
+      break;
     case "storageSizes":
       workerSizes = { nand: message.nand, sd: message.sd, dldi: message.dldi };
       updateStorageInfo();
@@ -2625,10 +2681,14 @@ async function bootWorker() {
     await ready;
 
     workerReady = true;
+    await autoloadSystemManifestFromQuery();
     coreValue.textContent = "WASM (worker)";
     setStatus("Ready");
     romInput.disabled = false;
+    ciaInput.disabled = false;
+    bootMenuBtn.disabled = false;
     audioBtn.disabled = false;
+    wifiBridge.autoStart();
     startLoop();
     await autoloadRomFromQuery();
   } catch (error) {
@@ -2658,7 +2718,90 @@ async function loadRomWorker(romBytes, romName) {
   saveValue.textContent = result.saveStatus;
   canvas.focus();
   audio.startPreferred();
+  wifiBridge.autoStart();
   setStatus(romName);
+}
+
+async function bootFirmwareWorker() {
+  loading = true;
+  try {
+    sendSettings();
+    setStatus("Starting menu");
+    const result = await coreCall({ type: "bootFirmware" });
+    if (!result.ok) throw new Error(result.error);
+
+    romLoaded = true;
+    paused = false;
+    stateStem = result.stateStem;
+    romDisplayName = result.name;
+    dropWorkerFrames();
+    pauseBtn.disabled = false;
+    resetBtn.disabled = false;
+    pauseBtn.textContent = "Pause";
+    saveValue.textContent = "menu";
+    audio.startPreferred();
+    wifiBridge.autoStart();
+    setStatus(romDisplayName);
+  } catch (error) {
+    console.error(error);
+    setStatus(error.message);
+  } finally {
+    loading = false;
+    resetPacing();
+  }
+}
+
+async function installCiaWorker(file) {
+  const wasPaused = paused;
+  const shouldRebootMenu = romLoaded && stateStem === "dsi-firmware-menu";
+  let consoleWasClosed = false;
+  try {
+    paused = true;
+    pauseBtn.textContent = "Resume";
+    coreWorker.postMessage({ type: "pause", paused: true });
+    setStatus("Installing DSiWare");
+
+    const target = dsiwareInstallTargetSelect.value === "sd" ? "sd" : "nand";
+    if (target === "sd" && !dsiSdEnableInput.checked) {
+      dsiSdEnableInput.checked = true;
+      applyDsiStorageOptions();
+    } else {
+      applyDsiStorageOptions(false);
+    }
+    sendSettings();
+
+    const ciaBytes = new Uint8Array(await file.arrayBuffer());
+    const keyBytes = ciaCommonKeyBytes();
+    const result = await coreCall({ type: "installCia", ciaBytes, keyBytes, target }, [ciaBytes.buffer]);
+    if (!result.ok) throw new Error(result.error || "Failed to install CIA");
+
+    consoleWasClosed = true;
+    setStatus(target === "sd" ? "DSiWare installed to virtual SD image" : "DSiWare installed to NAND");
+
+    if (shouldRebootMenu) {
+      await bootFirmwareMenu();
+      return;
+    }
+
+    romLoaded = false;
+    pauseBtn.disabled = true;
+    resetBtn.disabled = true;
+    pauseBtn.textContent = "Pause";
+    saveValue.textContent = "-";
+  } catch (error) {
+    console.error(error);
+    setStatus(error.message || "Failed to install CIA");
+  } finally {
+    ciaInput.value = "";
+    if (!shouldRebootMenu && !consoleWasClosed) {
+      paused = wasPaused;
+      pauseBtn.textContent = romLoaded && paused ? "Resume" : "Pause";
+      if (!paused) {
+        dropWorkerFrames();
+        coreWorker.postMessage({ type: "pause", paused: false });
+      }
+    }
+  }
 }
 
 async function resetWorker() {
@@ -2770,6 +2913,23 @@ function stateSlotInfo(slot) {
   };
 }
 
+async function createSavestateBytesAny() {
+  if (!workerMode) return createSavestateBytes();
+  const result = await coreCall({ type: "stateCreate" });
+  if (!result.ok) throw new Error(result.error);
+  return result.bytes;
+}
+
+async function loadSavestateBytesAny(bytes) {
+  if (!workerMode) {
+    loadSavestateBytes(bytes);
+    return;
+  }
+  const result = await coreCall({ type: "stateLoad", bytes }, [bytes.buffer]);
+  if (!result.ok) throw new Error(result.error);
+  dropWorkerFrames();
+}
+
 function createSavestateBytes() {
   if (!Module || !instance || !romLoaded) throw new Error("Carregue uma ROM primeiro");
   if (!Module._pilas_save_state(instance)) {
@@ -2798,7 +2958,7 @@ function loadSavestateBytes(bytes) {
 
 async function saveStateToFile() {
   try {
-    const bytes = createSavestateBytes();
+    const bytes = await createSavestateBytesAny();
     const blob = new Blob([bytes], { type: "application/octet-stream" });
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
@@ -2819,7 +2979,7 @@ async function loadStateFile(file) {
   if (!file) return;
   try {
     const bytes = new Uint8Array(await file.arrayBuffer());
-    loadSavestateBytes(bytes);
+    await loadSavestateBytesAny(bytes);
     setStatus("Save state loaded");
   } catch (error) {
     console.error(error);
@@ -2831,6 +2991,14 @@ async function loadStateFile(file) {
 
 async function saveBrowserState(slot) {
   try {
+    if (workerMode) {
+      const result = await coreCall({ type: "stateSaveSlot", slot, romName: romDisplayName });
+      if (!result.ok) throw new Error(result.error);
+      setStatus(`State saved to slot ${slot}`);
+      hideStateModal();
+      return;
+    }
+
     const bytes = createSavestateBytes();
     Module.FS.writeFile(statePath(slot), bytes);
     writeStateMeta(slot, {
@@ -2850,6 +3018,15 @@ async function saveBrowserState(slot) {
 
 async function loadBrowserState(slot) {
   try {
+    if (workerMode) {
+      const result = await coreCall({ type: "stateLoadSlot", slot });
+      if (!result.ok) throw new Error(result.error);
+      dropWorkerFrames();
+      setStatus(`State loaded from slot ${slot}`);
+      hideStateModal();
+      return;
+    }
+
     const bytes = readFile(statePath(slot));
     loadSavestateBytes(bytes);
     setStatus(`State loaded from slot ${slot}`);
@@ -2867,10 +3044,10 @@ function formatStateSlot(info) {
   return `${date}${sizeMb ? ` - ${sizeMb}` : ""}`;
 }
 
-function showStateModal(mode) {
+async function showStateModal(mode) {
   stateModalMode = mode;
   stateModalTitle.textContent = mode === "save" ? "Save to browser" : "Load from browser";
-  renderStateSlots();
+  await renderStateSlots();
   stateModal.hidden = false;
 }
 
@@ -2878,10 +3055,13 @@ function hideStateModal() {
   stateModal.hidden = true;
 }
 
-function renderStateSlots() {
+async function renderStateSlots() {
+  const infos = workerMode
+    ? (await coreCall({ type: "stateSlots" })).slots
+    : Array.from({ length: browserStateSlots }, (_, index) => stateSlotInfo(index + 1));
   stateSlotList.replaceChildren();
-  for (let slot = 1; slot <= browserStateSlots; slot++) {
-    const info = stateSlotInfo(slot);
+  for (const info of infos) {
+    const slot = info.slot;
     const button = document.createElement("button");
     button.type = "button";
     button.className = "slot-button";
@@ -2959,7 +3139,11 @@ async function loadRomBytesInner(romBytes, romName) {
 }
 
 async function bootFirmwareMenu() {
-  if (!Module || !instance || loading) return;
+  if (!coreReady() || loading) return;
+  if (workerMode) {
+    await bootFirmwareWorker();
+    return;
+  }
 
   loading = true;
   try {
@@ -3778,6 +3962,7 @@ globalThis.PilasMelonDS = {
   wifiBridge,
   perfLog,
   get workerFrames() { return workerFramesTotal; },
+  get coreWorker() { return coreWorker; },
   get instance() { return instance; },
   get module() { return Module; },
   get renderer() { return videoRenderer?.mode || ""; },

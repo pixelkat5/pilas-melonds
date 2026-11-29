@@ -2,8 +2,9 @@
 // frame in the core no longer blocks the page, and the worker runs a few frames ahead of the display
 // to hide frame time spikes. Opt in with ?worker=1.
 //
-// Supported here: ROM loading, saves, DS and DSi settings, SD/NAND images and BIOS/firmware files.
-// Not supported yet: save states, CIA install, Wi-Fi, camera and microphone.
+// Everything the page can do with the core goes through here: ROM loading, saves, save states,
+// DS and DSi settings, SD/NAND images, BIOS/firmware files, CIA install, microphone, camera and Wi-Fi.
+// The Wi-Fi sockets, camera capture and microphone capture stay on the page and talk to the core by message.
 import { ImageStore } from "./image-store.js";
 
 const mountRoot = "/pilas";
@@ -66,9 +67,21 @@ let storageSignature = null;
 let storageChangedAt = 0;
 let storageDirtySince = 0;
 let consoleMessages = 0;
+let stateStem = "";
+let wifiEnabled = false;
+let lastCameraMask = 0;
+const browserStateSlots = 6;
 
 function post(message, transfer) {
   self.postMessage(message, transfer || []);
+}
+
+function reply(id, result) {
+  const transfer = [];
+  for (const value of Object.values(result)) {
+    if (value instanceof Uint8Array) transfer.push(value.buffer);
+  }
+  post({ type: "result", id, ...result }, transfer);
 }
 
 function perfEvent(type, detail) {
@@ -470,6 +483,177 @@ function forwardConsole(level, text) {
   post({ type: "console", level, text: String(text) });
 }
 
+function statePath(slot) {
+  return `${stateRoot}/${stateStem}-slot${slot}.pilasav`;
+}
+
+function stateMetaPath(slot) {
+  return `${stateRoot}/${stateStem}-slot${slot}.json`;
+}
+
+function readStateMeta(slot) {
+  try {
+    const bytes = readFile(stateMetaPath(slot));
+    if (!bytes.length) return null;
+    return JSON.parse(decoder.decode(bytes));
+  } catch {
+    return null;
+  }
+}
+
+function stateSlots() {
+  const slots = [];
+  for (let slot = 1; slot <= browserStateSlots; slot++) {
+    const path = statePath(slot);
+    const exists = fileExists(path);
+    const meta = exists ? readStateMeta(slot) : null;
+    slots.push({
+      slot,
+      exists,
+      size: exists ? fileSize(path) : 0,
+      createdAt: meta?.createdAt || "",
+      romName: meta?.romName || "",
+    });
+  }
+  return slots;
+}
+
+function createStateBytes() {
+  if (!romLoaded) throw new Error("Carregue uma ROM primeiro");
+  if (!Module._pilas_save_state(instance)) throw new Error(lastError() || "Failed to save state");
+
+  const ptr = Module._pilas_get_state_ptr(instance);
+  const len = Module._pilas_get_state_length(instance);
+  if (!ptr || len <= 0) throw new Error("Save state is empty");
+  return Uint8Array.from(Module.HEAPU8.subarray(ptr, ptr + len));
+}
+
+function loadStateBytes(bytes) {
+  if (!romLoaded) throw new Error("Carregue uma ROM primeiro");
+  if (!bytes?.length) throw new Error("Save state file is empty");
+
+  const ptr = allocBytes(bytes);
+  const ok = Module._pilas_load_state(instance, ptr, bytes.length);
+  freePtr(ptr);
+  if (!ok) throw new Error(lastError() || "Failed to load state");
+  resetPacing();
+}
+
+async function saveStateSlot({ slot, romName }) {
+  const bytes = createStateBytes();
+  Module.FS.writeFile(statePath(slot), bytes);
+  const meta = { slot, romName, createdAt: new Date().toISOString(), size: bytes.length };
+  Module.FS.writeFile(stateMetaPath(slot), encoder.encode(JSON.stringify(meta, null, 2)));
+  syncReason = `saveState slot ${slot}`;
+  await syncfs(false);
+}
+
+async function bootFirmware() {
+  if (!Module || !instance || loading) return { ok: false, error: "Core is busy" };
+  loading = true;
+  try {
+    if (romLoaded) await flushSaves(true);
+    applySettings();
+    if (!Module._pilas_boot_firmware(instance)) return { ok: false, error: lastError() || "Failed to start firmware" };
+
+    romLoaded = true;
+    paused = false;
+    savePath = "";
+    saveDirty = false;
+    const mode = settings.consoleMode === "dsi" ? "dsi" : "ds";
+    stateStem = `${mode}-firmware-menu`;
+    setRtc();
+    return { ok: true, stateStem, name: mode === "dsi" ? "DSi firmware menu" : "DS firmware menu" };
+  } finally {
+    loading = false;
+    resetPacing();
+  }
+}
+
+async function installCia({ ciaBytes, keyBytes, target }) {
+  await flushSaves(true);
+  paused = true;
+  applySettings();
+
+  const ciaPtr = allocBytes(ciaBytes);
+  const keyPtr = keyBytes.length ? allocBytes(keyBytes) : 0;
+  let ok = 0;
+  try {
+    ok = Module._pilas_install_dsiware_cia(instance, ciaPtr, ciaBytes.length, target === "sd" ? 1 : 0, keyPtr, keyBytes.length);
+  } finally {
+    freePtr(ciaPtr);
+    freePtr(keyPtr);
+  }
+  if (!ok) return { ok: false, error: lastError() || "Failed to install CIA" };
+
+  syncReason = "installCia";
+  await syncfs(false);
+  postStorageSizes();
+  return { ok: true };
+}
+
+async function downloadImage({ kind }) {
+  await syncStorageSnapshot();
+  const path = kind === "nand" ? dsiNandPath : (kind === "dldi" ? dldiSdPath : dsiSdPath);
+  const bytes = readFile(path);
+  if (!bytes.length) return { ok: false, error: "Not stored in the browser yet" };
+  return { ok: true, bytes };
+}
+
+function pushMic({ pcm }) {
+  if (!Module || !instance) return;
+  const ptr = Module._malloc(pcm.byteLength);
+  Module.HEAP16.set(pcm, ptr >> 1);
+  Module._pilas_push_mic_samples(instance, ptr, pcm.length);
+  Module._free(ptr);
+}
+
+function pollCameraMask() {
+  const mask = Module._pilas_camera_active_mask(instance);
+  if (mask !== lastCameraMask) {
+    lastCameraMask = mask;
+    post({ type: "cameraMask", mask });
+  }
+  return mask;
+}
+
+function pushCamera({ frame, selected }) {
+  if (!Module || !instance) return;
+  const ptr = Module._malloc(frame.byteLength);
+  Module.HEAPU32.set(frame, ptr >> 2);
+  const activeMask = pollCameraMask();
+  const targetMask = activeMask || (1 << selected);
+  for (let num = 0; num < 2; num++) {
+    if (targetMask & (1 << num)) Module._pilas_push_camera_yuyv(instance, num, ptr, frame.length);
+  }
+  Module._free(ptr);
+}
+
+function pushWifiRx({ packetType, body, tsLow, tsHigh, aid }) {
+  if (!Module || !instance) return;
+  const ptr = allocBytes(body);
+  Module._pilas_push_wifi_rx(instance, packetType, ptr, body.length, tsLow, tsHigh, aid);
+  freePtr(ptr);
+}
+
+function pumpWifi() {
+  if (!wifiEnabled) return;
+
+  let sent = 0;
+  while (Module._pilas_wifi_tx_pending(instance) > 0 && sent < 8) {
+    const type = Module._pilas_wifi_tx_type(instance);
+    const len = Module._pilas_wifi_tx_len(instance);
+    const ptr = Module._pilas_wifi_tx_ptr(instance);
+    const tsLow = Module._pilas_wifi_tx_timestamp_low(instance) >>> 0;
+    const tsHigh = Module._pilas_wifi_tx_timestamp_high(instance) >>> 0;
+    const aid = Module._pilas_wifi_tx_aid(instance) & 0xFFFF;
+    const body = ptr && len > 0 ? Module.HEAPU8.slice(ptr, ptr + len) : new Uint8Array();
+    post({ type: "wifiTx", packetType: type, body, tsLow, tsHigh, aid }, [body.buffer]);
+    Module._pilas_wifi_tx_drop(instance);
+    sent++;
+  }
+}
+
 async function loadRom({ name, bytes }) {
   if (!Module || !instance || loading) return { ok: false, error: "Core is busy" };
   loading = true;
@@ -493,14 +677,16 @@ async function loadRom({ name, bytes }) {
     romLoaded = true;
     paused = false;
     saveDirty = false;
+    stateStem = `${safeName(name)}-${romHash}`;
     setRtc();
-    return { ok: true, saveStatus: saveBytes.length ? "ok" : "new", stateStem: `${safeName(name)}-${romHash}` };
+    return { ok: true, saveStatus: saveBytes.length ? "ok" : "new", stateStem };
   } finally {
     loading = false;
+    resetPacing();
   }
 }
 
-async function saveSystem({ key, path, bytes }) {
+async function saveSystem({ key, path, bytes, sync = true }) {
   Module.FS.writeFile(path, bytes);
   if (key === "firmware") setFirmware(bytes);
   else if (key === "dsiFirmware") setDsiFirmware(bytes);
@@ -514,8 +700,10 @@ async function saveSystem({ key, path, bytes }) {
   } else if (key === "dsiBios9" || key === "dsiBios7") applyStoredDsiBioses();
   else applyStoredBioses();
 
-  syncReason = `saveSystem ${key}`;
-  await syncfs(false);
+  if (sync) {
+    syncReason = `saveSystem ${key}`;
+    await syncfs(false);
+  }
   postStorageSizes();
 }
 
@@ -573,6 +761,7 @@ async function loop() {
   let accumulator = 0;
   let lastSavePoll = 0;
   let lastRtc = 0;
+  let lastCameraPoll = 0;
 
   for (;;) {
     const now = performance.now();
@@ -593,6 +782,7 @@ async function loop() {
       Module._pilas_run_frame(instance);
       const frameEnd = performance.now();
       pumpAudio();
+      pumpWifi();
       const pumpEnd = performance.now();
       if (slow > 1) spin((pumpEnd - frameStart) * (slow - 1));
       accumulator -= frameIntervalMs;
@@ -614,6 +804,11 @@ async function loop() {
       lastRtc = now;
     }
 
+    if (now - lastCameraPoll > 500) {
+      pollCameraMask();
+      lastCameraPoll = now;
+    }
+
     // Wait for the next frame to be due, or for the display to catch up.
     await sleep(inFlight >= maxInFlight ? 2 : Math.max(1, frameIntervalMs - (accumulator + leadMs) - 1));
   }
@@ -633,11 +828,51 @@ self.onmessage = async (event) => {
         applySettings();
         break;
       case "loadRom":
-        post({ type: "result", id: message.id, ...(await loadRom(message)) });
+        reply(message.id, await loadRom(message));
+        break;
+      case "bootFirmware":
+        reply(message.id, await bootFirmware());
+        break;
+      case "installCia":
+        reply(message.id, await installCia(message));
+        break;
+      case "downloadImage":
+        reply(message.id, await downloadImage(message));
         break;
       case "saveSystem":
         await saveSystem(message);
-        post({ type: "result", id: message.id, ok: true });
+        reply(message.id, { ok: true });
+        break;
+      case "stateSlots":
+        reply(message.id, { ok: true, slots: stateSlots() });
+        break;
+      case "stateCreate":
+        reply(message.id, { ok: true, bytes: createStateBytes() });
+        break;
+      case "stateLoad":
+        loadStateBytes(message.bytes);
+        reply(message.id, { ok: true });
+        break;
+      case "stateSaveSlot":
+        await saveStateSlot(message);
+        reply(message.id, { ok: true });
+        break;
+      case "stateLoadSlot":
+        loadStateBytes(readFile(statePath(message.slot)));
+        reply(message.id, { ok: true });
+        break;
+      case "mic":
+        pushMic(message);
+        break;
+      case "camera":
+        pushCamera(message);
+        break;
+      case "wifiEnable":
+        wifiEnabled = !!message.enabled;
+        if (Module && instance) Module._pilas_set_wifi_bridge_enabled(instance, wifiEnabled ? 1 : 0);
+        break;
+      case "wifiRx":
+        pushWifiRx(message);
         break;
       case "key":
         if (Module && instance) Module._pilas_set_key_mask(instance, message.mask);
@@ -657,7 +892,7 @@ self.onmessage = async (event) => {
             paused = false;
             resetPacing();
           }
-          post({ type: "result", id: message.id, ok: !!ok, error: ok ? "" : lastError() || "Reset failed" });
+          reply(message.id, { ok: !!ok, error: ok ? "" : lastError() || "Reset failed" });
         }
         break;
       case "frameShown":
@@ -683,6 +918,6 @@ self.onmessage = async (event) => {
     }
   } catch (error) {
     perfEvent("core-error", String(error?.stack || error));
-    if (message.id !== undefined) post({ type: "result", id: message.id, ok: false, error: String(error?.message || error) });
+    if (message.id !== undefined) reply(message.id, { ok: false, error: String(error?.message || error) });
   }
 };

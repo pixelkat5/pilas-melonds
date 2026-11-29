@@ -49,8 +49,39 @@ export class PerfLog {
     this.audioQueueFrames = null;
     this.device = null;
     this.getContext = () => ({});
+    this.spans = [];
+    this.timerLagMax = 0;
+    this.consoleEvents = 0;
 
     this.observeLongTasks();
+    this.startHeartbeat();
+  }
+
+  // A timer that should fire every 50 ms. If rAF stalls while this lags too, JS was blocked.
+  // If rAF stalls but this stays on time, the browser delayed frames instead.
+  startHeartbeat() {
+    let expected = performance.now() + 50;
+    setInterval(() => {
+      const now = performance.now();
+      this.timerLagMax = Math.max(this.timerLagMax, now - expected);
+      expected = now + 50;
+    }, 50);
+  }
+
+  // Records how long a section of work took, so stalls can be matched to what ran.
+  // Pass the performance.now() taken before the work.
+  span(name, startedAt) {
+    const end = performance.now();
+    const ms = end - startedAt;
+    if (ms < 2) return;
+    this.spans.push({ name, at: end, ms });
+    if (this.spans.length > 80) this.spans.shift();
+  }
+
+  recentSpans(sinceMs) {
+    return this.spans
+      .filter((s) => s.at >= sinceMs)
+      .map((s) => `${s.name} ${round(s.ms, 1)}ms @${round(s.at - this.startedAt, 0)}`);
   }
 
   observeLongTasks() {
@@ -131,6 +162,8 @@ export class PerfLog {
   }
 
   event(type, detail) {
+    // Emulator console spam must not push stall events out of the ring.
+    if (type.startsWith("console.") && ++this.consoleEvents > 150) return;
     this.events.push({ t: round(performance.now() - this.startedAt, 0), type, detail: detail ?? null });
     if (this.events.length > maxEvents) this.events.shift();
   }
@@ -149,7 +182,15 @@ export class PerfLog {
       bucket.deltaMax = Math.max(bucket.deltaMax, delta);
       if (delta > 33.4) bucket.hitches33++;
       if (delta > 50) bucket.hitches50++;
-      if (delta > 100) bucket.hitches100++;
+      if (delta > 100) {
+        bucket.hitches100++;
+        this.event("stall", {
+          gapMs: round(delta, 0),
+          timerLagMs: round(this.timerLagMax, 0),
+          // Spans that finished inside the gap or in the tick just before it.
+          spans: this.recentSpans(now - delta - 40),
+        });
+      }
     }
     this.lastTickAt = now;
 
@@ -189,6 +230,7 @@ export class PerfLog {
       renderAvgMs: b.ticks ? round(b.renderMsSum / b.ticks, 2) : 0,
       renderMaxMs: round(b.renderMsMax, 2),
       tickMaxMs: round(b.tickMsMax, 1),
+      timerLagMaxMs: round(this.timerLagMax, 0),
       capped: b.capped,
       longTasks: b.longTasks,
       longTaskMaxMs: round(b.longTaskMsMax, 0),
@@ -198,6 +240,7 @@ export class PerfLog {
     const memory = performance.memory;
     if (memory) sample.heapMB = round(memory.usedJSHeapSize / 1048576, 1);
 
+    this.timerLagMax = 0;
     this.samples.push(sample);
     if (this.samples.length > maxSamples) this.samples.shift();
     this.bucket = newBucket(now);

@@ -1890,10 +1890,15 @@ function formatBytes(bytes) {
 
 function rawSyncfs(populate) {
   return new Promise((resolve, reject) => {
+    const startedAt = performance.now();
+    perfLog.event("syncfs-start", populate ? "populate" : "persist");
     Module.FS.syncfs(populate, (err) => {
+      perfLog.event("syncfs-end", `${Math.round(performance.now() - startedAt)}ms${err ? " error" : ""}`);
       if (err) reject(err);
       else resolve();
     });
+    // The part of syncfs that ran synchronously before returning control.
+    perfLog.span("syncfs-sync", startedAt);
   });
 }
 
@@ -2899,7 +2904,9 @@ function startLoop() {
 
 function tick(now) {
   if (romLoaded && !paused && !loading && !document.hidden) {
+    const gamepadStart = performance.now();
     pollGamepad();
+    perfLog.span("gamepad", gamepadStart);
 
     const elapsed = Math.min(now - lastTickTime, maxCatchUpMs);
     lastTickTime = now;
@@ -2945,8 +2952,12 @@ function tick(now) {
     });
 
     if (now - lastSavePollTime >= savePollIntervalMs) {
+      const flushStart = performance.now();
       flushSaves(false);
+      perfLog.span("flushSaves", flushStart);
+      const pollStart = performance.now();
       pollStorageChanges(now);
+      perfLog.span("pollStorage", pollStart);
       lastSavePollTime = now;
     }
 

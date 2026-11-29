@@ -577,6 +577,7 @@ class AudioEngine {
         const data = event.data;
         if (data?.type === "underrun") perfLog.audioUnderrun();
         else if (data?.type === "stats") perfLog.audioStats(data.fill, data.rate);
+        else if (data?.type === "captured") perfLog.audioCapture = data.samples;
       };
       if (workerMode) attachWorkerAudio(this.node);
       this.gainNode = this.context.createGain();
@@ -3963,6 +3964,7 @@ globalThis.PilasMelonDS = {
   perfLog,
   get workerFrames() { return workerFramesTotal; },
   get coreWorker() { return coreWorker; },
+  get audioNode() { return audio.node; },
   get instance() { return instance; },
   get module() { return Module; },
   get renderer() { return videoRenderer?.mode || ""; },

@@ -1,3 +1,5 @@
+import { PerfLog } from "./perf-log.js";
+
 const screenWidth = 256;
 const screenHeight = 192;
 const screenCount = 2;
@@ -83,6 +85,8 @@ const stateModal = $("stateModal");
 const stateModalTitle = $("stateModalTitle");
 const stateModalCloseBtn = $("stateModalCloseBtn");
 const stateSlotList = $("stateSlotList");
+const perfLogBtn = $("perfLogBtn");
+const perfLog = new PerfLog();
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const rendererStorageKey = "pilas.renderer";
@@ -552,6 +556,9 @@ class AudioEngine {
         numberOfOutputs: 1,
         outputChannelCount: [2],
       });
+      this.node.port.onmessage = (event) => {
+        if (event.data?.type === "underrun") perfLog.audioUnderrun();
+      };
       this.gainNode = this.context.createGain();
       this.node.connect(this.gainNode);
       this.gainNode.connect(this.context.destination);
@@ -1510,6 +1517,59 @@ const wifiBridge = new WifiBridge();
 function setStatus(text) {
   statusText.textContent = text;
   if (sessionValue) sessionValue.textContent = text;
+  perfLog.event("status", text);
+}
+
+function setupPerfLog() {
+  perfLog.setContextProvider(() => ({
+    renderer: videoRenderer?.mode || "",
+    consoleMode: consoleModeSelect.value,
+    bootMode: bootModeSelect.value,
+    dsiDspHle: dsiDspHleInput.checked,
+    canvasSize: canvasSizeSelect.value,
+    canvasPixels: `${canvas.width}x${canvas.height}`,
+    canvasCssWidth: Math.round(canvas.getBoundingClientRect().width),
+    rom: romDisplayName,
+    romLoaded,
+    paused,
+    audio: {
+      enabled: audio.enabled,
+      state: audio.context?.state || null,
+      sampleRate: audio.context?.sampleRate || null,
+      baseLatencyMs: audio.context ? Math.round(audio.context.baseLatency * 1000) : null,
+      outputLatencyMs: audio.context?.outputLatency != null ? Math.round(audio.context.outputLatency * 1000) : null,
+    },
+    isMobileClass: document.documentElement.classList.contains("is-mobile") || document.body.classList.contains("is-mobile"),
+    fullscreen: !!document.fullscreenElement,
+  }));
+
+  for (const level of ["warn", "error"]) {
+    const original = console[level].bind(console);
+    console[level] = (...args) => {
+      perfLog.event(`console.${level}`, args.map((arg) => (arg instanceof Error ? arg.stack || arg.message : String(arg))).join(" ").slice(0, 400));
+      original(...args);
+    };
+  }
+
+  window.addEventListener("error", (event) => perfLog.event("error", `${event.message} (${event.filename}:${event.lineno})`));
+  window.addEventListener("unhandledrejection", (event) => perfLog.event("rejection", String(event.reason?.stack || event.reason).slice(0, 400)));
+  document.addEventListener("visibilitychange", () => perfLog.event("visibility", document.visibilityState));
+  document.addEventListener("fullscreenchange", () => perfLog.event("fullscreen", String(!!document.fullscreenElement)));
+
+  perfLog.collectDevice();
+
+  perfLogBtn.addEventListener("click", () => {
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+    const url = URL.createObjectURL(perfLog.toBlob());
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `pilas-perf-log-${stamp}.json`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setStatus("Performance log saved");
+  });
 }
 
 function storageGet(key, fallback) {
@@ -2846,20 +2906,43 @@ function tick(now) {
     emulationAccumulator += elapsed;
 
     let framesThisTick = 0;
+    let emuMs = 0;
+    let emuMaxMs = 0;
+    let audioMs = 0;
     while (emulationAccumulator >= frameIntervalMs && framesThisTick < maxFramesPerTick) {
+      const frameStart = performance.now();
       Module._pilas_run_frame(instance);
+      const frameEnd = performance.now();
       audio.pump();
       wifiBridge.pump();
+      const pumpEnd = performance.now();
+      emuMs += frameEnd - frameStart;
+      emuMaxMs = Math.max(emuMaxMs, frameEnd - frameStart);
+      audioMs += pumpEnd - frameEnd;
       emulationAccumulator -= frameIntervalMs;
       framesThisTick++;
     }
 
-    if (emulationAccumulator > frameIntervalMs) emulationAccumulator = frameIntervalMs;
+    const capped = emulationAccumulator > frameIntervalMs;
+    if (capped) emulationAccumulator = frameIntervalMs;
 
+    let renderMs = 0;
     if (framesThisTick > 0) {
+      const renderStart = performance.now();
       renderFrame();
+      renderMs = performance.now() - renderStart;
       framesSinceFps += framesThisTick;
     }
+
+    perfLog.tick(now, {
+      frames: framesThisTick,
+      emuMs,
+      emuMaxMs,
+      audioMs,
+      renderMs,
+      capped,
+      totalMs: performance.now() - now,
+    });
 
     if (now - lastSavePollTime >= savePollIntervalMs) {
       flushSaves(false);
@@ -2887,6 +2970,7 @@ function tick(now) {
   } else {
     lastTickTime = now;
     emulationAccumulator = 0;
+    perfLog.idle();
   }
 
   requestAnimationFrame(tick);
@@ -3324,6 +3408,7 @@ globalThis.PilasMelonDS = {
 };
 
 async function startApp() {
+  setupPerfLog();
   romInput.disabled = true;
   ciaInput.disabled = true;
   bootMenuBtn.disabled = true;

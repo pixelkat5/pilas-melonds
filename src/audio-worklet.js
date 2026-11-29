@@ -62,6 +62,7 @@ class PilasAudioWorklet extends AudioWorkletProcessor {
         if (!this.current) {
           this.primed = false;
           this.available = 0;
+          this.port.postMessage({ type: "underrun" });
           const remaining = count - i;
           for (let j = i; j < count; j++) {
             const g = 1 - (j - i + 1) / remaining;

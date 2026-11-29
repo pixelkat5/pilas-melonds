@@ -1,0 +1,254 @@
+// Lightweight performance recorder. Collects one summary sample per second plus
+// notable events, and exports everything as a JSON file for diagnosing slow devices.
+
+const maxSamples = 900;
+const maxEvents = 400;
+
+function round(value, digits = 2) {
+  const scale = 10 ** digits;
+  return Math.round(value * scale) / scale;
+}
+
+function percentile(sorted, p) {
+  if (!sorted.length) return 0;
+  const index = Math.min(sorted.length - 1, Math.floor(sorted.length * p));
+  return sorted[index];
+}
+
+function newBucket(startedAt) {
+  return {
+    startedAt,
+    ticks: 0,
+    deltaSum: 0,
+    deltaMax: 0,
+    hitches33: 0,
+    hitches50: 0,
+    hitches100: 0,
+    emuFrames: 0,
+    emuMsSum: 0,
+    emuMsMax: 0,
+    audioMsSum: 0,
+    renderMsSum: 0,
+    renderMsMax: 0,
+    tickMsMax: 0,
+    capped: 0,
+    longTasks: 0,
+    longTaskMsMax: 0,
+  };
+}
+
+export class PerfLog {
+  constructor() {
+    this.startedAt = performance.now();
+    this.startedWall = new Date().toISOString();
+    this.samples = [];
+    this.events = [];
+    this.bucket = newBucket(this.startedAt);
+    this.lastTickAt = 0;
+    this.audioUnderruns = 0;
+    this.audioQueueFrames = null;
+    this.device = null;
+    this.getContext = () => ({});
+
+    this.observeLongTasks();
+  }
+
+  observeLongTasks() {
+    try {
+      const observer = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          this.bucket.longTasks++;
+          this.bucket.longTaskMsMax = Math.max(this.bucket.longTaskMsMax, entry.duration);
+        }
+      });
+      observer.observe({ entryTypes: ["longtask"] });
+    } catch {
+      // Long task API is not available everywhere.
+    }
+  }
+
+  // Supplies live app state (renderer, settings, audio) at export and sample time.
+  setContextProvider(fn) {
+    this.getContext = fn;
+  }
+
+  async collectDevice(extra = {}) {
+    const nav = navigator;
+    const device = {
+      userAgent: nav.userAgent,
+      platform: nav.platform,
+      hardwareConcurrency: nav.hardwareConcurrency ?? null,
+      deviceMemoryGB: nav.deviceMemory ?? null,
+      language: nav.language,
+      screen: `${screen.width}x${screen.height}`,
+      devicePixelRatio: window.devicePixelRatio,
+      viewport: `${window.innerWidth}x${window.innerHeight}`,
+      coarsePointer: matchMedia("(pointer: coarse)").matches,
+      crossOriginIsolated: window.crossOriginIsolated === true,
+      sharedArrayBuffer: typeof SharedArrayBuffer !== "undefined",
+      connection: nav.connection
+        ? { type: nav.connection.effectiveType, downlink: nav.connection.downlink, saveData: nav.connection.saveData }
+        : null,
+      ...extra,
+    };
+
+    try {
+      const uaData = nav.userAgentData;
+      if (uaData?.getHighEntropyValues) {
+        const high = await uaData.getHighEntropyValues(["model", "platformVersion", "architecture"]);
+        device.model = high.model || null;
+        device.platformVersion = high.platformVersion || null;
+        device.architecture = high.architecture || null;
+      }
+    } catch {
+    }
+
+    try {
+      const probe = document.createElement("canvas");
+      const gl = probe.getContext("webgl2") || probe.getContext("webgl");
+      if (gl) {
+        const info = gl.getExtension("WEBGL_debug_renderer_info");
+        device.gpu = info
+          ? { vendor: gl.getParameter(info.UNMASKED_VENDOR_WEBGL), renderer: gl.getParameter(info.UNMASKED_RENDERER_WEBGL) }
+          : { vendor: gl.getParameter(gl.VENDOR), renderer: gl.getParameter(gl.RENDERER) };
+        device.webgl2 = typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext;
+      } else {
+        device.gpu = null;
+      }
+    } catch {
+    }
+
+    try {
+      device.webgpu = "gpu" in nav;
+      if (nav.getBattery) {
+        const battery = await nav.getBattery();
+        device.battery = { level: battery.level, charging: battery.charging };
+      }
+    } catch {
+    }
+
+    this.device = device;
+  }
+
+  event(type, detail) {
+    this.events.push({ t: round(performance.now() - this.startedAt, 0), type, detail: detail ?? null });
+    if (this.events.length > maxEvents) this.events.shift();
+  }
+
+  audioUnderrun(queueFrames) {
+    this.audioUnderruns++;
+    if (typeof queueFrames === "number") this.audioQueueFrames = queueFrames;
+  }
+
+  // Called once per emulated rAF tick with the timings measured by the loop.
+  tick(now, info) {
+    const bucket = this.bucket;
+    if (this.lastTickAt) {
+      const delta = now - this.lastTickAt;
+      bucket.deltaSum += delta;
+      bucket.deltaMax = Math.max(bucket.deltaMax, delta);
+      if (delta > 33.4) bucket.hitches33++;
+      if (delta > 50) bucket.hitches50++;
+      if (delta > 100) bucket.hitches100++;
+    }
+    this.lastTickAt = now;
+
+    bucket.ticks++;
+    bucket.emuFrames += info.frames;
+    bucket.emuMsSum += info.emuMs;
+    bucket.emuMsMax = Math.max(bucket.emuMsMax, info.emuMaxMs);
+    bucket.audioMsSum += info.audioMs;
+    bucket.renderMsSum += info.renderMs;
+    bucket.renderMsMax = Math.max(bucket.renderMsMax, info.renderMs);
+    bucket.tickMsMax = Math.max(bucket.tickMsMax, info.totalMs);
+    if (info.capped) bucket.capped++;
+
+    if (now - bucket.startedAt >= 1000) this.closeBucket(now);
+  }
+
+ 
+  idle() {
+    this.lastTickAt = 0;
+  }
+
+  closeBucket(now) {
+    const b = this.bucket;
+    const seconds = Math.max((now - b.startedAt) / 1000, 0.001);
+    const sample = {
+      t: round((now - this.startedAt) / 1000, 1),
+      fps: round(b.emuFrames / seconds, 1),
+      rafHz: round(b.ticks / seconds, 1),
+      rafAvgMs: b.ticks > 1 ? round(b.deltaSum / (b.ticks - 1), 1) : 0,
+      rafMaxMs: round(b.deltaMax, 1),
+      hitch33: b.hitches33,
+      hitch50: b.hitches50,
+      hitch100: b.hitches100,
+      emuAvgMs: b.emuFrames ? round(b.emuMsSum / b.emuFrames, 2) : 0,
+      emuMaxMs: round(b.emuMsMax, 2),
+      audioMs: round(b.audioMsSum, 1),
+      renderAvgMs: b.ticks ? round(b.renderMsSum / b.ticks, 2) : 0,
+      renderMaxMs: round(b.renderMsMax, 2),
+      tickMaxMs: round(b.tickMsMax, 1),
+      capped: b.capped,
+      longTasks: b.longTasks,
+      longTaskMaxMs: round(b.longTaskMsMax, 0),
+      underruns: this.audioUnderruns,
+    };
+
+    const memory = performance.memory;
+    if (memory) sample.heapMB = round(memory.usedJSHeapSize / 1048576, 1);
+
+    this.samples.push(sample);
+    if (this.samples.length > maxSamples) this.samples.shift();
+    this.bucket = newBucket(now);
+  }
+
+  summary() {
+    const active = this.samples.filter((s) => s.fps > 0);
+    if (!active.length) return null;
+
+    const fps = active.map((s) => s.fps).sort((a, b) => a - b);
+    const emu = active.map((s) => s.emuAvgMs).sort((a, b) => a - b);
+    const sum = (key) => this.samples.reduce((total, s) => total + s[key], 0);
+
+    return {
+      activeSeconds: active.length,
+      fpsAvg: round(fps.reduce((a, b) => a + b, 0) / fps.length, 1),
+      fpsMin: fps[0],
+      fpsP5: percentile(fps, 0.05),
+      fpsMedian: percentile(fps, 0.5),
+      emuAvgMsMedian: percentile(emu, 0.5),
+      emuAvgMsP95: percentile(emu, 0.95),
+      emuMaxMsWorst: Math.max(...active.map((s) => s.emuMaxMs)),
+      renderAvgMsMedian: percentile(active.map((s) => s.renderAvgMs).sort((a, b) => a - b), 0.5),
+      secondsBelow55fps: active.filter((s) => s.fps < 55).length,
+      secondsBelow30fps: active.filter((s) => s.fps < 30).length,
+      hitches33: sum("hitch33"),
+      hitches50: sum("hitch50"),
+      hitches100: sum("hitch100"),
+      cappedTicks: sum("capped"),
+      longTasks: sum("longTasks"),
+      audioUnderruns: this.audioUnderruns,
+      frameBudgetMs: round(1000 / 59.8261, 2),
+    };
+  }
+
+  snapshot() {
+    return {
+      format: "pilas-perf-log-v1",
+      exportedAt: new Date().toISOString(),
+      sessionStartedAt: this.startedWall,
+      sessionSeconds: round((performance.now() - this.startedAt) / 1000, 1),
+      notes: "emuAvgMs is wall time of one _pilas_run_frame call. frameBudgetMs is the limit for full speed. capped counts ticks where the emulator could not catch up. Samples are one per second.",
+      device: this.device,
+      state: this.getContext(),
+      summary: this.summary(),
+      events: this.events,
+      samples: this.samples,
+    };
+  }
+
+  toBlob() {
+    return new Blob([JSON.stringify(this.snapshot(), null, 1)], { type: "application/json" });
+  }
+}

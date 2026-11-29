@@ -88,6 +88,21 @@ const stateModalCloseBtn = $("stateModalCloseBtn");
 const stateSlotList = $("stateSlotList");
 const perfLogBtn = $("perfLogBtn");
 const perfLog = new PerfLog();
+
+// Opt-in: the emulator core runs in a worker, see core-worker.js.
+const workerMode = new URL(location.href).searchParams.get("worker") === "1" && typeof Worker !== "undefined";
+let coreWorker = null;
+let workerReady = false;
+let workerReadyResolve = null;
+let workerReadyReject = null;
+let coreCallId = 0;
+const coreCalls = new Map();
+const workerFrames = [];
+let lastWorkerFrame = null;
+let workerEmu = { frames: 0, emuMs: 0, emuMaxMs: 0, audioMs: 0 };
+let workerSizes = { nand: 0, sd: 0, dldi: 0 };
+let lastSentMask = -1;
+let workerFramesTotal = 0;
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const rendererStorageKey = "pilas.renderer";
@@ -540,7 +555,7 @@ class AudioEngine {
   }
 
   async start() {
-    if (!Module || !instance) return;
+    if (!coreReady()) return;
 
     if (!this.context) {
       const AudioContextCtor = window.AudioContext || window.webkitAudioContext;
@@ -562,10 +577,11 @@ class AudioEngine {
         if (data?.type === "underrun") perfLog.audioUnderrun();
         else if (data?.type === "stats") perfLog.audioStats(data.fill, data.rate);
       };
+      if (workerMode) attachWorkerAudio(this.node);
       this.gainNode = this.context.createGain();
       this.node.connect(this.gainNode);
       this.gainNode.connect(this.context.destination);
-      this.bufferPtr = Module._malloc(this.maxFrames * 2 * 2);
+      if (!workerMode) this.bufferPtr = Module._malloc(this.maxFrames * 2 * 2);
     }
 
     try {
@@ -1533,6 +1549,7 @@ function setupPerfLog() {
     canvasPixels: `${canvas.width}x${canvas.height}`,
     canvasCssWidth: Math.round(canvas.getBoundingClientRect().width),
     rom: romDisplayName,
+    workerMode,
     romLoaded,
     paused,
     audio: {
@@ -2110,11 +2127,11 @@ function setDldiSdCard(enabled, path = dldiSdPath, sizeMb = Number(dldiSdSizeSel
 }
 
 function updateStorageInfo() {
-  if (!Module) return;
+  if (!workerMode && !Module) return;
 
-  const nandSize = fileSize(dsiNandPath);
-  const sdSize = fileSize(dsiSdPath);
-  const dldiSize = fileSize(dldiSdPath);
+  const nandSize = workerMode ? workerSizes.nand : fileSize(dsiNandPath);
+  const sdSize = workerMode ? workerSizes.sd : fileSize(dsiSdPath);
+  const dldiSize = workerMode ? workerSizes.dldi : fileSize(dldiSdPath);
   const sdEnabled = dsiSdEnableInput.checked;
   const dldiEnabled = dldiSdEnableInput.checked;
   const sdSetting = storageGet(dsiSdAutoStorageKey, "0") === "1" ? "uploaded image" : `${dsiSdSizeSelect.value} MB virtual image`;
@@ -2261,10 +2278,11 @@ async function installCiaFile(file) {
 }
 
 function applyConsoleMode(persist = true) {
-  if (!Module || !instance) return;
+  if (!workerMode && (!Module || !instance)) return;
   const mode = consoleModeSelect.value === "dsi" ? "dsi" : "nds";
   const dspHle = dsiDspHleInput.checked;
-  Module._pilas_set_console_mode(instance, mode === "dsi" ? 1 : 0, dspHle ? 1 : 0);
+  if (!workerMode) Module._pilas_set_console_mode(instance, mode === "dsi" ? 1 : 0, dspHle ? 1 : 0);
+  else sendSettings();
   coreValue.textContent = mode === "dsi" ? "WASM DSi" : "WASM";
   if (persist) {
     storageSet(consoleModeStorageKey, mode);
@@ -2273,18 +2291,19 @@ function applyConsoleMode(persist = true) {
 }
 
 function applyBootOptions(persist = true) {
-  if (!Module || !instance) return;
+  if (!workerMode && (!Module || !instance)) return;
   const directBoot = bootModeSelect.value !== "firmware";
-  Module._pilas_set_direct_boot(instance, directBoot ? 1 : 0);
+  if (!workerMode) Module._pilas_set_direct_boot(instance, directBoot ? 1 : 0);
+  else sendSettings();
   if (persist) storageSet(bootModeStorageKey, directBoot ? "direct" : "firmware");
 }
 
 function applyDsiStorageOptions(persist = true) {
-  if (!Module || !instance) return;
+  if (!workerMode && (!Module || !instance)) return;
   const enabled = dsiSdEnableInput.checked;
   const size = Number(dsiSdSizeSelect.value) || 128;
   const autoSize = storageGet(dsiSdAutoStorageKey, "0") === "1";
-  setDsiSdCard(enabled, dsiSdPath, autoSize ? 0 : size, false);
+  if (!workerMode) setDsiSdCard(enabled, dsiSdPath, autoSize ? 0 : size, false);
   if (persist) {
     storageSet(dsiSdEnableStorageKey, enabled ? "1" : "0");
     storageSet(dsiSdSizeStorageKey, String(size));
@@ -2293,11 +2312,11 @@ function applyDsiStorageOptions(persist = true) {
 }
 
 function applyDldiStorageOptions(persist = true) {
-  if (!Module || !instance) return;
+  if (!workerMode && (!Module || !instance)) return;
   const enabled = dldiSdEnableInput.checked;
   const size = Number(dldiSdSizeSelect.value) || 128;
   const autoSize = storageGet(dldiSdAutoStorageKey, "0") === "1";
-  setDldiSdCard(enabled, dldiSdPath, autoSize ? 0 : size, false);
+  if (!workerMode) setDldiSdCard(enabled, dldiSdPath, autoSize ? 0 : size, false);
   if (persist) {
     storageSet(dldiSdEnableStorageKey, enabled ? "1" : "0");
     storageSet(dldiSdSizeStorageKey, String(size));
@@ -2318,6 +2337,19 @@ async function saveSystemBytes(key, bytes, options = {}) {
   const { sync = true, status = true } = options;
   const def = systemFileDefs[key];
   validateSystemFile(key, bytes);
+
+  if (workerMode) {
+    if (key === "dsiSd") {
+      dsiSdEnableInput.checked = true;
+      storageSet(dsiSdAutoStorageKey, "1");
+    } else if (key === "dldiSd") {
+      dldiSdEnableInput.checked = true;
+      storageSet(dldiSdAutoStorageKey, "1");
+    }
+    await coreCall({ type: "saveSystem", key, path: def.path, bytes }, [bytes.buffer]);
+    if (status) setStatus(`${def.label} saved`);
+    return;
+  }
 
   Module.FS.writeFile(def.path, bytes);
   if (key === "firmware") setFirmware(bytes);
@@ -2429,7 +2461,224 @@ async function autoloadSystemManifestFromQuery() {
   }
 }
 
+function coreReady() {
+  return workerMode ? workerReady : !!(Module && instance);
+}
+
+function coreCall(message, transfer) {
+  return new Promise((resolve) => {
+    const id = ++coreCallId;
+    coreCalls.set(id, resolve);
+    coreWorker.postMessage({ ...message, id }, transfer || []);
+  });
+}
+
+function currentSettings() {
+  return {
+    consoleMode: consoleModeSelect.value === "dsi" ? "dsi" : "nds",
+    dspHle: dsiDspHleInput.checked,
+    directBoot: bootModeSelect.value !== "firmware",
+    dsiSd: {
+      enabled: dsiSdEnableInput.checked,
+      size: Number(dsiSdSizeSelect.value) || 128,
+      auto: storageGet(dsiSdAutoStorageKey, "0") === "1",
+    },
+    dldi: {
+      enabled: dldiSdEnableInput.checked,
+      size: Number(dldiSdSizeSelect.value) || 128,
+      auto: storageGet(dldiSdAutoStorageKey, "0") === "1",
+    },
+  };
+}
+
+function sendSettings() {
+  if (workerMode && coreWorker) coreWorker.postMessage({ type: "settings", settings: currentSettings() });
+}
+
+function attachWorkerAudio(node) {
+  const channel = new MessageChannel();
+  node.port.postMessage({ type: "attach", port: channel.port2 }, [channel.port2]);
+  coreWorker.postMessage({ type: "audioPort", port: channel.port1 }, [channel.port1]);
+}
+
+function touchCall(x, y, down) {
+  if (workerMode) coreWorker?.postMessage({ type: "touch", x, y, down });
+  else Module._pilas_set_touch(instance, x, y, down);
+}
+
+// Frames the worker finished but the display has not shown. Tell it they are gone so it keeps going.
+function dropWorkerFrames() {
+  const count = workerFrames.length;
+  workerFrames.length = 0;
+  if (count) coreWorker?.postMessage({ type: "frameShown", count });
+}
+
+function presentWorkerFrame() {
+  if (!workerFrames.length) return 0;
+
+  // The display is slower than the core, skip ahead instead of building up delay.
+  let dropped = 0;
+  while (workerFrames.length > 3) {
+    workerFrames.shift();
+    dropped++;
+  }
+
+  lastWorkerFrame = new Uint8Array(workerFrames.shift());
+  if (videoRenderer) videoRenderer.draw(lastWorkerFrame, 0);
+  coreWorker.postMessage({ type: "frameShown", count: 1 + dropped });
+  return 1;
+}
+
+function workerTick(now) {
+  if (romLoaded && !paused && !loading && !document.hidden) {
+    pollGamepad();
+
+    const renderStart = performance.now();
+    const presented = presentWorkerFrame();
+    const renderMs = performance.now() - renderStart;
+    const emu = workerEmu;
+    workerEmu = { frames: 0, emuMs: 0, emuMaxMs: 0, audioMs: 0 };
+    framesSinceFps += emu.frames;
+
+    perfLog.tick(now, {
+      frames: emu.frames,
+      emuMs: emu.emuMs,
+      emuMaxMs: emu.emuMaxMs,
+      audioMs: emu.audioMs,
+      renderMs,
+      capped: false,
+      totalMs: performance.now() - now,
+      presented,
+    });
+
+    if (now - lastFpsTime >= 1000) {
+      const measuredFps = (framesSinceFps * 1000) / (now - lastFpsTime);
+      fpsValue.textContent = Math.round(measuredFps).toString();
+      speedValue.textContent = `${Math.round((measuredFps / ndsFrameRate) * 100)}%`;
+      framesSinceFps = 0;
+      lastFpsTime = now;
+    }
+  } else {
+    lastTickTime = now;
+    lastFpsTime = now;
+    framesSinceFps = 0;
+    perfLog.idle();
+  }
+}
+
+function onWorkerMessage(event) {
+  const message = event.data;
+  switch (message.type) {
+    case "ready":
+      workerReadyResolve?.();
+      break;
+    case "frame":
+      workerFramesTotal += message.frames;
+      workerEmu.frames += message.frames;
+      workerEmu.emuMs += message.emuMs;
+      workerEmu.emuMaxMs = Math.max(workerEmu.emuMaxMs, message.emuMaxMs);
+      workerEmu.audioMs += message.audioMs;
+      if (message.buffer) workerFrames.push(message.buffer);
+      break;
+    case "result":
+      coreCalls.get(message.id)?.(message);
+      coreCalls.delete(message.id);
+      break;
+    case "event":
+      perfLog.event(message.eventType, message.detail);
+      break;
+    case "console":
+      console[message.level === "warn" ? "warn" : "log"](message.text);
+      break;
+    case "status":
+      setStatus(message.text);
+      break;
+    case "saveState":
+      saveValue.textContent = message.value;
+      break;
+    case "storageSizes":
+      workerSizes = { nand: message.nand, sd: message.sd, dldi: message.dldi };
+      updateStorageInfo();
+      break;
+    default:
+      break;
+  }
+}
+
+async function bootWorker() {
+  try {
+    coreWorker = new Worker(new URL("./core-worker.js", import.meta.url), { type: "module" });
+    const ready = new Promise((resolve, reject) => {
+      workerReadyResolve = resolve;
+      workerReadyReject = reject;
+    });
+    coreWorker.onmessage = onWorkerMessage;
+    coreWorker.onerror = (event) => {
+      console.error(event.message || "Core worker failed");
+      workerReadyReject?.(new Error(event.message || "Core worker failed"));
+    };
+    coreWorker.postMessage({
+      type: "init",
+      settings: currentSettings(),
+      slow: Number(new URL(location.href).searchParams.get("slow")) || 1,
+    });
+    await ready;
+
+    workerReady = true;
+    coreValue.textContent = "WASM (worker)";
+    setStatus("Ready");
+    romInput.disabled = false;
+    audioBtn.disabled = false;
+    startLoop();
+    await autoloadRomFromQuery();
+  } catch (error) {
+    coreValue.textContent = "missing";
+    setStatus("WASM core not found");
+    console.error(error);
+  }
+}
+
+async function loadRomWorker(romBytes, romName) {
+  sendSettings();
+  setStatus("Loading ROM");
+  const result = await coreCall({ type: "loadRom", name: romName, bytes: romBytes }, [romBytes.buffer]);
+  if (!result.ok) {
+    setStatus(result.error || "Failed to load ROM");
+    return;
+  }
+
+  stateStem = result.stateStem;
+  romDisplayName = romName;
+  romLoaded = true;
+  paused = false;
+  dropWorkerFrames();
+  pauseBtn.disabled = false;
+  resetBtn.disabled = false;
+  pauseBtn.textContent = "Pause";
+  saveValue.textContent = result.saveStatus;
+  canvas.focus();
+  audio.startPreferred();
+  setStatus(romName);
+}
+
+async function resetWorker() {
+  const result = await coreCall({ type: "reset" });
+  if (!result.ok) {
+    setStatus(result.error || "Reset failed");
+    return;
+  }
+  paused = false;
+  dropWorkerFrames();
+  pauseBtn.textContent = "Pause";
+  canvas.focus();
+}
+
 async function bootCore() {
+  if (workerMode) {
+    await bootWorker();
+    return;
+  }
+
   try {
     const coreUrl = new URL("../pilas-melonds-core.js", import.meta.url).href;
     const factory = (await import(coreUrl)).default;
@@ -2649,18 +2898,18 @@ function renderStateSlots() {
 }
 
 async function loadRom(file) {
-  if (!Module || !instance || !file) return;
+  if (!coreReady() || !file) return;
 
   const romBytes = new Uint8Array(await file.arrayBuffer());
   await loadRomBytes(romBytes, file.name);
 }
 
 async function loadRomBytes(romBytes, romName = "game.nds") {
-  if (!Module || !instance || !romBytes?.length || loading) return;
+  if (!coreReady() || !romBytes?.length || loading) return;
 
   loading = true;
   try {
-    await loadRomBytesInner(romBytes, romName);
+    await (workerMode ? loadRomWorker(romBytes, romName) : loadRomBytesInner(romBytes, romName));
   } finally {
     loading = false;
     resetPacing();
@@ -2790,6 +3039,10 @@ function setRtcFromHost() {
 }
 
 function renderFrame() {
+  if (workerMode) {
+    if (lastWorkerFrame && videoRenderer) videoRenderer.draw(lastWorkerFrame, 0);
+    return;
+  }
   if (!Module || !instance || !videoRenderer) return;
   const ptr = Module._pilas_get_framebuffer_ptr(instance);
   const size = Module._pilas_get_framebuffer_size(instance);
@@ -2802,6 +3055,14 @@ function combinedMask() {
 }
 
 function applyInputMask() {
+  if (workerMode) {
+    const mask = combinedMask();
+    if (mask !== lastSentMask) {
+      lastSentMask = mask;
+      coreWorker?.postMessage({ type: "key", mask });
+    }
+    return;
+  }
   if (!Module || !instance) return;
   Module._pilas_set_key_mask(instance, combinedMask());
 }
@@ -2841,9 +3102,9 @@ function pollGamepad() {
 }
 
 function setTouchFromPointer(event, active) {
-  if (!Module || !instance) return;
+  if (!workerMode && (!Module || !instance)) return;
   if (!active) {
-    Module._pilas_set_touch(instance, 0, 0, 0);
+    touchCall(0, 0, 0);
     return;
   }
 
@@ -2852,11 +3113,11 @@ function setTouchFromPointer(event, active) {
   const y = Math.floor((event.clientY - rect.top) * ((screenHeight * screenCount) / rect.height));
 
   if (x < 0 || x >= screenWidth || y < screenHeight || y >= screenHeight * screenCount) {
-    Module._pilas_set_touch(instance, 0, 0, 0);
+    touchCall(0, 0, 0);
     return;
   }
 
-  Module._pilas_set_touch(instance, x, y - screenHeight, 1);
+  touchCall(x, y - screenHeight, 1);
 }
 
 async function flushSaves(force = false) {
@@ -2985,6 +3246,12 @@ function startLoop() {
 }
 
 function tick(now) {
+  if (workerMode) {
+    workerTick(now);
+    requestAnimationFrame(tick);
+    return;
+  }
+
   if (romLoaded && !paused && !loading && !document.hidden) {
     const gamepadStart = performance.now();
     pollGamepad();
@@ -3082,6 +3349,10 @@ bootMenuBtn.addEventListener("click", () => {
 pauseBtn.addEventListener("click", async () => {
   paused = !paused;
   pauseBtn.textContent = paused ? "Resume" : "Pause";
+  if (workerMode) {
+    if (!paused) dropWorkerFrames();
+    coreWorker.postMessage({ type: "pause", paused });
+  }
   if (paused) await flushSaves(true);
   else {
     emulationAccumulator = 0;
@@ -3091,6 +3362,10 @@ pauseBtn.addEventListener("click", async () => {
 });
 
 resetBtn.addEventListener("click", () => {
+  if (workerMode) {
+    resetWorker();
+    return;
+  }
   if (!Module || !instance) return;
   if (!Module._pilas_reset(instance)) {
     setStatus(cString(Module._pilas_last_error(instance)) || "Reset failed");
@@ -3118,7 +3393,7 @@ fullscreenExitBtn.addEventListener("click", () => {
 
 bios9Input.addEventListener("change", async () => {
   const file = bios9Input.files[0];
-  if (!file || !Module) return;
+  if (!file || !coreReady()) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
     await saveSystemBytes("bios9", bytes);
@@ -3130,7 +3405,7 @@ bios9Input.addEventListener("change", async () => {
 
 bios7Input.addEventListener("change", async () => {
   const file = bios7Input.files[0];
-  if (!file || !Module) return;
+  if (!file || !coreReady()) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
     await saveSystemBytes("bios7", bytes);
@@ -3142,7 +3417,7 @@ bios7Input.addEventListener("change", async () => {
 
 firmwareInput.addEventListener("change", async () => {
   const file = firmwareInput.files[0];
-  if (!file || !Module) return;
+  if (!file || !coreReady()) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
     await saveSystemBytes("firmware", bytes);
@@ -3154,7 +3429,7 @@ firmwareInput.addEventListener("change", async () => {
 
 dsiBios9Input.addEventListener("change", async () => {
   const file = dsiBios9Input.files[0];
-  if (!file || !Module) return;
+  if (!file || !coreReady()) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
     await saveSystemBytes("dsiBios9", bytes);
@@ -3166,7 +3441,7 @@ dsiBios9Input.addEventListener("change", async () => {
 
 dsiBios7Input.addEventListener("change", async () => {
   const file = dsiBios7Input.files[0];
-  if (!file || !Module) return;
+  if (!file || !coreReady()) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
     await saveSystemBytes("dsiBios7", bytes);
@@ -3178,7 +3453,7 @@ dsiBios7Input.addEventListener("change", async () => {
 
 dsiFirmwareInput.addEventListener("change", async () => {
   const file = dsiFirmwareInput.files[0];
-  if (!file || !Module) return;
+  if (!file || !coreReady()) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
     await saveSystemBytes("dsiFirmware", bytes);
@@ -3190,7 +3465,7 @@ dsiFirmwareInput.addEventListener("change", async () => {
 
 dsiNandInput.addEventListener("change", async () => {
   const file = dsiNandInput.files[0];
-  if (!file || !Module) return;
+  if (!file || !coreReady()) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
     await saveSystemBytes("dsiNand", bytes);
@@ -3202,7 +3477,7 @@ dsiNandInput.addEventListener("change", async () => {
 
 dsiSdInput.addEventListener("change", async () => {
   const file = dsiSdInput.files[0];
-  if (!file || !Module) return;
+  if (!file || !coreReady()) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
     await saveSystemBytes("dsiSd", bytes);
@@ -3214,7 +3489,7 @@ dsiSdInput.addEventListener("change", async () => {
 
 dldiSdInput.addEventListener("change", async () => {
   const file = dldiSdInput.files[0];
-  if (!file || !Module) return;
+  if (!file || !coreReady()) return;
   const bytes = new Uint8Array(await file.arrayBuffer());
   try {
     await saveSystemBytes("dldiSd", bytes);
@@ -3396,9 +3671,14 @@ window.addEventListener("resize", updateDeviceClass);
 // Browsers throttle or pause rAF in background tabs.
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
+    if (workerMode) {
+      dropWorkerFrames();
+      coreWorker?.postMessage({ type: "active", active: true });
+    }
     audio.resumeFromBackground();
     resetPacing();
   } else {
+    if (workerMode) coreWorker?.postMessage({ type: "active", active: false });
     audio.suspendForBackground();
     flushSaves(false);
     if (imageStore?.hasDirty()) syncStorageSnapshot();
@@ -3497,6 +3777,7 @@ globalThis.PilasMelonDS = {
   mediaBridge,
   wifiBridge,
   perfLog,
+  get workerFrames() { return workerFramesTotal; },
   get instance() { return instance; },
   get module() { return Module; },
   get renderer() { return videoRenderer?.mode || ""; },

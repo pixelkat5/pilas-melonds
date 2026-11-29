@@ -35,6 +35,8 @@ function newBucket(startedAt) {
     capped: 0,
     longTasks: 0,
     longTaskMsMax: 0,
+    presented: 0,
+    repeats: 0,
   };
 }
 
@@ -212,6 +214,11 @@ export class PerfLog {
     this.lastTickAt = now;
 
     bucket.ticks++;
+    // Worker mode only: how many display ticks had a new frame and how many had to repeat the old one.
+    if (info.presented !== undefined) {
+      bucket.presented += info.presented;
+      if (!info.presented) bucket.repeats++;
+    }
     bucket.emuFrames += info.frames;
     bucket.emuMsSum += info.emuMs;
     bucket.emuMsMax = Math.max(bucket.emuMsMax, info.emuMaxMs);
@@ -260,6 +267,10 @@ export class PerfLog {
     if (memory) sample.heapMB = round(memory.usedJSHeapSize / 1048576, 1);
 
     this.timerLagMax = 0;
+    if (b.presented || b.repeats) {
+      sample.presented = b.presented;
+      sample.repeats = b.repeats;
+    }
     this.samples.push(sample);
     if (this.samples.length > maxSamples) this.samples.shift();
     this.bucket = newBucket(now);

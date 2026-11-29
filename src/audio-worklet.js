@@ -24,11 +24,14 @@ class PilasAudioWorklet extends AudioWorkletProcessor {
     this.rate = 1;
     this.blocks = 0;
 
-    this.port.onmessage = (event) => {
+    const handle = (event) => {
       const data = event.data;
       if (!data) return;
 
-      if (data.type === "samples" && data.samples) {
+      if (data.type === "attach" && data.port) {
+        // Samples can also arrive straight from the core worker over this port.
+        data.port.onmessage = handle;
+      } else if (data.type === "samples" && data.samples) {
         const samples = data.samples;
         const frames = samples.length >> 1;
         for (let i = 0; i < frames; i++) {
@@ -48,6 +51,7 @@ class PilasAudioWorklet extends AudioWorkletProcessor {
         this.fadeIn = 0;
       }
     };
+    this.port.onmessage = handle;
   }
 
   process(_, outputs) {

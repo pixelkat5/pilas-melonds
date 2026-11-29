@@ -1888,10 +1888,13 @@ function formatBytes(bytes) {
   return `${value >= 10 || unit === 0 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
+// Why the next persist was requested, recorded in the performance log
+let syncReason = "unknown";
+
 function rawSyncfs(populate) {
   return new Promise((resolve, reject) => {
     const startedAt = performance.now();
-    perfLog.event("syncfs-start", populate ? "populate" : "persist");
+    perfLog.event("syncfs-start", populate ? "populate" : `persist (${syncReason})`);
     Module.FS.syncfs(populate, (err) => {
       perfLog.event("syncfs-end", `${Math.round(performance.now() - startedAt)}ms${err ? " error" : ""}`);
       if (err) reject(err);
@@ -1916,10 +1919,91 @@ function syncfs(populate) {
   return run;
 }
 
+// IDBFS rewrites a whole file whenever its mtime changes, even if the bytes are identical. The core
+// touches the big NAND/SD images regularly, so every persist cloned and stored tens of MB on the main
+// thread. Remember a hash of what IndexedDB holds for each large file and skip the write when the
+// content has not really changed.
+const idbLargeFileBytes = 1024 * 1024;
+const persistedHashes = new Map();
+
+function hashBytes(bytes) {
+  let a = 0x811c9dc5 | 0;
+  let b = 0x01000193 | 0;
+  const tail = bytes.byteLength & 3;
+  const words = bytes.byteOffset % 4 === 0
+    ? new Uint32Array(bytes.buffer, bytes.byteOffset, bytes.byteLength >>> 2)
+    : new Uint32Array(bytes.slice(0, bytes.byteLength - tail).buffer);
+  for (let i = 0; i < words.length; i++) {
+    const w = words[i];
+    a = Math.imul(a ^ w, 0x01000193);
+    b = Math.imul(b + w, 0x85ebca6b) ^ (b >>> 15);
+  }
+  for (let i = bytes.byteLength - tail; i < bytes.byteLength; i++) {
+    a = Math.imul(a ^ bytes[i], 0x01000193);
+  }
+  return `${bytes.byteLength}:${(a >>> 0).toString(16)}:${(b >>> 0).toString(16)}`;
+}
+
+function installIdbfsDedupe() {
+  const idbfs = Module.IDBFS;
+  const originalStore = idbfs.storeRemoteEntry;
+
+  idbfs.storeRemoteEntry = (store, path, entry, callback) => {
+    const contents = entry?.contents;
+    if (!contents || contents.byteLength < idbLargeFileBytes) {
+      originalStore(store, path, entry, callback);
+      return;
+    }
+
+    const timestamp = entry.timestamp instanceof Date ? entry.timestamp.getTime() : entry.timestamp;
+    const known = persistedHashes.get(path);
+
+    // Same mtime as the last time we confirmed it matches IndexedDB, nothing to hash.
+    if (known && known.timestamp === timestamp) {
+      callback();
+      return;
+    }
+
+    const startedAt = performance.now();
+    const hash = hashBytes(contents);
+    const hashMs = Math.round(performance.now() - startedAt);
+
+    if (known && known.hash === hash) {
+      persistedHashes.set(path, { hash, timestamp });
+      perfLog.event("idbfs-skip", `${path} ${contents.byteLength}B unchanged, hash ${hashMs}ms`);
+      callback();
+      return;
+    }
+
+    originalStore(store, path, entry, (err) => {
+      if (!err) persistedHashes.set(path, { hash, timestamp });
+      perfLog.event("idbfs-store", `${path} ${contents.byteLength}B hash ${hashMs}ms${err ? " error" : ""}`);
+      callback(err);
+    });
+  };
+}
+
+// Right after populate the in-memory files equal what IndexedDB holds, so record their hashes.
+function recordPersistedHashes() {
+  for (const path of [dsiNandPath, dsiSdPath, dldiSdPath]) {
+    try {
+      const node = Module.FS.lookupPath(path).node;
+      const bytes = node.contents?.subarray(0, node.usedBytes);
+      if (bytes && bytes.byteLength >= idbLargeFileBytes) {
+        persistedHashes.set(path, { hash: hashBytes(bytes), timestamp: Module.FS.stat(path).mtime.getTime() });
+      }
+    } catch {
+      // File does not exist yet.
+    }
+  }
+}
+
 async function initStorage() {
   mkdir(mountRoot);
   Module.FS.mount(Module.IDBFS, {}, mountRoot);
+  installIdbfsDedupe();
   await syncfs(true);
+  recordPersistedHashes();
   mkdir(saveRoot);
   mkdir(stateRoot);
   mkdir(systemRoot);
@@ -2797,6 +2881,7 @@ async function flushSaves(force = false) {
   let releaseSync;
   syncInFlight = new Promise((resolve) => { releaseSync = resolve; });
   try {
+    syncReason = `flushSaves save=${saveDirty} firmware=${firmwareDirty} force=${force}`;
     if (saveDirty && savePath) {
       const ptr = Module._pilas_get_nds_save_ptr(instance);
       const len = Module._pilas_get_nds_save_length(instance);
@@ -2838,6 +2923,7 @@ async function syncStorageSnapshot() {
   let releaseSync;
   syncInFlight = new Promise((resolve) => { releaseSync = resolve; });
   try {
+    syncReason = `storageSnapshot ${storageSignature}`;
     await syncfs(false);
     updateStorageInfo();
   } catch (error) {
@@ -2868,9 +2954,9 @@ function pollStorageChanges(now) {
 
   const signature = storageFileSignature();
   if (storageSignature === null) {
+    // First look at the files, nothing has changed yet so do not schedule a persist.
     storageSignature = signature;
     storageChangedAt = now;
-    storageDirtySince = now;
     return;
   }
 

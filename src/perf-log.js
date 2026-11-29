@@ -3,6 +3,7 @@
 
 const maxSamples = 900;
 const maxEvents = 400;
+const maxStalls = 150;
 
 function round(value, digits = 2) {
   const scale = 10 ** digits;
@@ -43,6 +44,7 @@ export class PerfLog {
     this.startedWall = new Date().toISOString();
     this.samples = [];
     this.events = [];
+    this.stalls = [];
     this.bucket = newBucket(this.startedAt);
     this.lastTickAt = 0;
     this.audioUnderruns = 0;
@@ -164,7 +166,17 @@ export class PerfLog {
   event(type, detail) {
     // Emulator console spam must not push stall events out of the ring.
     if (type.startsWith("console.") && ++this.consoleEvents > 150) return;
-    this.events.push({ t: round(performance.now() - this.startedAt, 0), type, detail: detail ?? null });
+    const entry = { t: round(performance.now() - this.startedAt, 0), type, detail: detail ?? null };
+
+    // Stalls can number in the thousands on a slow device, so they get their own ring and
+    // never push load, storage and error events out of the main one.
+    if (type === "stall") {
+      this.stalls.push(entry);
+      if (this.stalls.length > maxStalls) this.stalls.shift();
+      return;
+    }
+
+    this.events.push(entry);
     if (this.events.length > maxEvents) this.events.shift();
   }
 
@@ -287,6 +299,7 @@ export class PerfLog {
       state: this.getContext(),
       summary: this.summary(),
       events: this.events,
+      stalls: this.stalls,
       samples: this.samples,
     };
   }

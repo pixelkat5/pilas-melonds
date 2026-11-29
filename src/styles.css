@@ -129,9 +129,14 @@ p {
   display: grid;
   grid-template-columns: minmax(320px, 1fr) minmax(292px, 380px);
   min-height: 0;
+  background: #11120f;
 }
 
 .stage {
+  /* Do not stretch with the side panel, or expanding it shifts the canvas */
+  align-self: start;
+  position: sticky;
+  top: 0;
   min-height: calc(100vh - 76px);
   display: grid;
   place-items: center;
@@ -727,6 +732,7 @@ p {
   }
 
   .stage {
+    position: relative;
     min-height: auto;
   }
 
